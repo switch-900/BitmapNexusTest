@@ -44,6 +44,39 @@
       padding: 22px;
     }
 
+    /* Full-screen loading layer, above the build and its controls. */
+    #loading-screen {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      display: none;
+      place-items: center;
+      background: #050505;
+      color: #ffffff;
+      padding: 24px;
+      text-align: center;
+    }
+
+    body.loading { overflow: hidden; }
+    body.loading #loading-screen { display: grid; }
+    body.loading main, body.loading #hud { visibility: hidden; }
+    .loading-message {
+      font-size: clamp(24px, 5vw, 42px);
+      font-weight: 700;
+      letter-spacing: -0.04em;
+    }
+    .loading-dots { display: inline-flex; }
+    .loading-dots span { animation: loading-dot 1.4s infinite both; }
+    .loading-dots span:nth-child(2) { animation-delay: .18s; }
+    .loading-dots span:nth-child(3) { animation-delay: .36s; }
+    @keyframes loading-dot {
+      0%, 80%, 100% { opacity: .25; }
+      40% { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .loading-dots span { animation: none; }
+    }
+
     body.staged {
       overflow: hidden;
     }
@@ -233,6 +266,7 @@
       inset: 0;
       width: 100vw;
       height: 100vh;
+      height: 100dvh;
       border: 0;
       background: #ffffff;
       color-scheme: light;
@@ -344,7 +378,11 @@
   </style>
 </head>
 
-<body>
+<body class="loading">
+  <div id="loading-screen" role="status" aria-live="polite" aria-label="Loading build">
+    <div class="loading-message" aria-hidden="true">Loading<span class="loading-dots"><span>.</span><span>.</span><span>.</span></span></div>
+  </div>
+  <noscript><style>body.loading #loading-screen { display:none; } body.loading main { visibility:visible; } body.loading { overflow:auto; }</style><p>JavaScript is required to launch the build.</p></noscript>
   <main>
     <section class="card">
       <div class="eyebrow">GitHub Pages → ordinals.com</div>
@@ -534,6 +572,42 @@
       var receiverInfo = { state: "unknown" };
       var receiverProbe = null;
       var lastWalletSignature = null;
+      var loadingSession = null;
+      var loadingTimer = null;
+      var handingOff = false;
+      var BUILD_READY_TIMEOUT_MS = 60000;
+
+      function showLoading() {
+        clearTimeout(loadingTimer);
+        loadingSession = null;
+        handingOff = false;
+        document.body.classList.add("loading");
+      }
+
+      function hideLoading() {
+        clearTimeout(loadingTimer);
+        loadingTimer = null;
+        loadingSession = null;
+        handingOff = false;
+        document.body.classList.remove("loading");
+      }
+
+      function finishLaunchLoading() {
+        if (!loadingSession && !handingOff) {
+          hideLoading();
+        }
+      }
+
+      function waitForBuildReady(s) {
+        showLoading();
+        loadingSession = s;
+        loadingTimer = setTimeout(function () {
+          if (loadingSession !== s) return;
+          endSession();
+          hideLoading();
+          setStatus("The build did not finish loading in time. Please try launching again.", true);
+        }, BUILD_READY_TIMEOUT_MS);
+      }
 
       /* ================================================================
          SMALL HELPERS
@@ -1355,6 +1429,16 @@
         };
 
         post({ kind: "hello" });
+
+        /* Hello confirms the bridge, not that the build has finished loading. */
+        function notifyBuildReady() {
+          post({ kind: "build-ready" });
+        }
+        if (document.readyState === "complete") {
+          setTimeout(notifyBuildReady, 0);
+        } else {
+          window.addEventListener("load", notifyBuildReady, { once: true });
+        }
       }
 
       function bridgeScriptTag(s) {
@@ -1505,6 +1589,15 @@
           return;
         }
 
+        /* Only the established build may dismiss its own loading screen. */
+        if (data.kind === "build-ready") {
+          if (s === session && s === loadingSession && s.helloSeen &&
+              event.source === s.child && event.origin === s.childOrigin) {
+            hideLoading();
+          }
+          return;
+        }
+
         s.child = event.source;
         s.childOrigin = event.origin;
 
@@ -1569,15 +1662,20 @@
           setStatus("Fetching " + buildUrl);
         }
 
-        var response = await fetch(cacheBust(buildUrl), {
-          cache: "no-store"
-        });
-
-        if (!response.ok) {
-          throw new Error("No build found at " + BUILD_ENTRY + ". HTTP " + response.status);
+        var controller = new AbortController();
+        var timeout = setTimeout(function () { controller.abort(); }, 30000);
+        var html;
+        try {
+          var response = await fetch(cacheBust(buildUrl), {
+            cache: "no-store", signal: controller.signal
+          });
+          if (!response.ok) {
+            throw new Error("No build found at " + BUILD_ENTRY + ". HTTP " + response.status);
+          }
+          html = await response.text();
+        } finally {
+          clearTimeout(timeout);
         }
-
-        var html = await response.text();
 
         if (!html.trim()) {
           throw new Error(BUILD_ENTRY + " exists but is empty.");
@@ -2063,6 +2161,7 @@
           receiverDidNotRender(s, "ordinals.com did not answer in time");
         }, RECEIVER_LOAD_TIMEOUT_MS));
 
+        waitForBuildReady(s);
         document.body.appendChild(frame);
 
         showStage(s, MODE_NAMES.frame);
@@ -2083,7 +2182,8 @@
           return fallback;
         }
 
-        setHudState("error");
+        endSession();
+        hideLoading();
         setStatus(reason + ".", true);
       }
 
@@ -2099,8 +2199,9 @@
         s.frame = frame;
         s.blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
 
-        document.body.appendChild(frame);
+        waitForBuildReady(s);
         frame.src = s.blobUrl;
+        document.body.appendChild(frame);
 
         showStage(s, MODE_NAMES.local);
         setStatus("Build running in local preview (" + bytes(html).toLocaleString() + " bytes). Wallet calls go to the wallet on this page.");
@@ -2123,8 +2224,8 @@
 
           if (tab) {
             tab.document.title = "Loading build...";
-            tab.document.body.style.cssText = "margin:0;background:#050505;color:#aaa;font:14px Arial,sans-serif;padding:24px";
-            tab.document.body.textContent = "Loading build...";
+            tab.document.body.style.cssText = "margin:0;min-height:100vh;display:grid;place-items:center;background:#050505;color:#fff;font:700 clamp(24px,5vw,42px) Arial,sans-serif;text-align:center";
+            tab.document.body.textContent = "Loading...";
           }
         } catch (error) {}
 
@@ -2200,6 +2301,7 @@
           var target = RECEIVER_URL + "#z=" + packed;
 
           if (packed && target.length <= MAX_HASH_URL_LENGTH) {
+            handingOff = true;
             window.location.href = target;
             return true;
           }
@@ -2222,6 +2324,7 @@
           window.history.pushState(null, "", window.location.href);
         } catch (error) {}
 
+        handingOff = true;
         window.location.replace(url);
         return true;
       }
@@ -2296,6 +2399,7 @@
       }
 
       async function launchBuild() {
+        showLoading();
         var preopened = currentMode() === "tab" ? preopenTab() : null;
 
         try {
@@ -2315,6 +2419,7 @@
           setStatus(error.message || String(error), true);
         } finally {
           setBusy(false);
+          finishLaunchLoading();
         }
       }
 
@@ -2326,6 +2431,7 @@
             throw new Error("Paste some HTML first.");
           }
 
+          showLoading();
           setBusy(true);
           await launch({ html: html }, { preopened: currentMode() === "tab" ? preopenTab() : null });
           appendWarnings(html);
@@ -2334,6 +2440,7 @@
           setStatus(error.message || String(error), true);
         } finally {
           setBusy(false);
+          finishLaunchLoading();
         }
       }
 
@@ -2357,10 +2464,12 @@
 
         if (!AUTO_LAUNCH_IF_BUILD_EXISTS || params.has("manual") || cameBack) {
           setStatus(cameBack ? backMessage() : "Ready. Auto-launch is off.");
+          hideLoading();
           return;
         }
 
         var build;
+        showLoading();
 
         try {
           setBusy(true);
@@ -2369,6 +2478,7 @@
           console.warn(error);
           setStatus("No /build/index.html found yet. Add one, then reload this page or press Launch build.");
           setBusy(false);
+          hideLoading();
           return;
         }
 
@@ -2391,6 +2501,7 @@
           setStatus(error.message || String(error), true);
         } finally {
           setBusy(false);
+          finishLaunchLoading();
         }
       }
 
@@ -2405,6 +2516,7 @@
           return;
         }
 
+        if (mode !== "tab") showLoading();
         var source = s.source;
         var preopened = mode === "tab" ? preopenTab() : null;
 
@@ -2435,6 +2547,8 @@
 
           endSession();
           setStatus(error.message || String(error), true);
+        } finally {
+          finishLaunchLoading();
         }
       }
 
@@ -2500,6 +2614,7 @@
       /* Coming back with the Back button can restore this page exactly as it was left. */
       window.addEventListener("pageshow", function (event) {
         if (event.persisted) {
+          hideLoading();
           setBusy(false);
           setStatus(backMessage());
         }
